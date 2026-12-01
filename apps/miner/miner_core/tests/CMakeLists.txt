@@ -33,7 +33,7 @@ set(JSON_DIR ${CORE_DIR}/../common/json)
 
 enable_testing()
 find_package(OpenSSL REQUIRED)
-link_libraries(OpenSSL::Crypto)
+link_libraries(OpenSSL::SSL OpenSSL::Crypto)
 include(${CORE_DIR}/../cmake/AupPubkey.cmake)
 
 set(PROD_DIR ${CORE_DIR}/../../../product/k230/miner)
@@ -136,6 +136,14 @@ target_include_directories(test_stratum_net PRIVATE ${STRATUM_DIR} ${JSON_DIR} $
 target_compile_definitions(test_stratum_net PRIVATE STRATUM_FIXTURES_DIR="${FIXTURES_DIR}")
 target_link_libraries(test_stratum_net PRIVATE pthread)
 add_test(NAME stratum_net COMMAND test_stratum_net)
+
+add_executable(test_sl test_sl.c
+    ${STRATUM_DIR}/sl_proto.c ${STRATUM_DIR}/sl_net.c
+    ${CORE_DIR}/work.c ${CORE_DIR}/../common/sha/sha256.c)
+target_include_directories(test_sl PRIVATE
+    ${STRATUM_DIR} ${CORE_DIR} ${CORE_DIR}/../common/sha ${CORE_DIR}/../osif)
+target_link_libraries(test_sl PRIVATE pthread m)
+add_test(NAME sl COMMAND test_sl)
 
 add_executable(test_driver_avalon test_driver_avalon.c ${CORE_DIR}/driver_avalon.c
     ${CORE_DIR}/avalon_gen.c ${CORE_DIR}/work.c ${CORE_DIR}/../common/sha/sha256.c)
@@ -334,7 +342,8 @@ endforeach()
 # target because test_core_reconnect stubs it.
 set(CORE_MINER_TU_LINK_SRC
     ${CORE_DIR}/work.c ${CORE_DIR}/share.c ${CORE_DIR}/pipeline.c ${CORE_DIR}/avalon_gen.c
-    ${STRATUM_DIR}/sv1.c ${POOL_DIR}/pool.c ${POOL_DIR}/pool_config.c
+    ${STRATUM_DIR}/sv1.c ${STRATUM_DIR}/sl_proto.c ${STRATUM_DIR}/sl_net.c
+    ${POOL_DIR}/pool.c ${POOL_DIR}/pool_config.c
     ${API_DIR}/mc_api_server.c ${API_DIR}/mc_api_cmds.c ${API_DIR}/mc_api_cmds_json.c
     ${API_DIR}/mc_api_cmds_text.c ${API_DIR}/mc_api_estats.c ${API_DIR}/mc_api_lcd.c
     ${API_DIR}/mc_api_identity.c ${CORE_DIR}/../hal/platform/linux/net_hwaddr.c
@@ -394,6 +403,20 @@ target_compile_definitions(test_core_reject PRIVATE
     STRATUM_FIXTURES_DIR="${CORE_DIR}/../tests/harness/fixtures")
 target_link_libraries(test_core_reject PRIVATE pthread m)
 add_test(NAME core_reject COMMAND test_core_reject)
+
+add_executable(test_core_sl_session test_core_sl_session.c ${CORE_MINER_TU_LINK_SRC}
+    ${STRATUM_DIR}/stratum_net.c
+    ${CTRL_CMDS_C} ${BOARDCONF_T})
+add_dependencies(test_core_sl_session gen_boardconf_nano3s)
+target_include_directories(test_core_sl_session PRIVATE
+    ${CORE_DIR} ${CORE_DIR}/../app ${STRATUM_DIR} ${API_DIR} ${JSON_DIR}
+    ${CORE_DIR}/../common/sha ${CORE_DIR}/../common/ini ${CORE_DIR}/../common/proto
+    ${CORE_DIR}/../hal ${CORE_DIR}/../hal/asic/a3197s ${CORE_DIR}/../hal/platform/linux
+    ${CORE_DIR}/../osif ${CORE_DIR}/../miner_mgmt/cali ${CORE_DIR}/../miner_mgmt/ctrl
+    ${CORE_DIR}/../miner_mgmt/api ${GEN_DIR}
+    ${CORE_DIR}/../hal/board)
+target_link_libraries(test_core_sl_session PRIVATE pthread m)
+add_test(NAME core_sl_session COMMAND test_core_sl_session)
 
 add_executable(test_core_reconnect test_core_reconnect.c ${CORE_MINER_TU_LINK_SRC}
     ${CTRL_CMDS_C} ${BOARDCONF_T})

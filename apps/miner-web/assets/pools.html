@@ -341,30 +341,45 @@
                         <div class="pool-panel-icon">Pool #1</div>
                         <div class="pool-panel-input">
                             <input class="input-item input-url" name="pool1" type="text"
-                                placeholder="stratum+tcp://xxxxxxx:3333">
+                                placeholder="stratum+tcp://host:3333 or stratum-local://host:3332"
+                                oninput="toggleSlFields(1)">
                             <input class="input-item input-worker" name="worker1" type="text" placeholder="worker">
                             <input class="input-item input-password" name="passwd1" type="password"
                                 autocomplete="new-password" placeholder="password">
+                            <input class="input-item input-payout hidden" type="text"
+                                placeholder="payout address (optional, for open-mode Stratum Local)">
+                            <input class="input-item input-graffiti hidden" type="text"
+                                placeholder="coinbase graffiti (optional, Stratum Local)">
                         </div>
                     </div>
                     <div class="pool-panel pool-panel2 hidden">
                         <div class="pool-panel-icon">Pool #2</div>
                         <div class="pool-panel-input">
                             <input class="input-item input-url" name="pool2" type="text"
-                                placeholder="stratum+tcp://xxxxxxx:3333">
+                                placeholder="stratum+tcp://host:3333 or stratum-local://host:3332"
+                                oninput="toggleSlFields(2)">
                             <input class="input-item input-worker" name="worker2" type="text" placeholder="worker">
                             <input class="input-item input-password" name="passwd2" type="password"
                                 autocomplete="new-password" placeholder="password">
+                            <input class="input-item input-payout hidden" type="text"
+                                placeholder="payout address (optional, for open-mode Stratum Local)">
+                            <input class="input-item input-graffiti hidden" type="text"
+                                placeholder="coinbase graffiti (optional, Stratum Local)">
                         </div>
                     </div>
                     <div class="pool-panel pool-panel3 hidden">
                         <div class="pool-panel-icon">Pool #3</div>
                         <div class="pool-panel-input">
                             <input class="input-item input-url" name="pool3" type="text"
-                                placeholder="stratum+tcp://xxxxxxx:3333">
+                                placeholder="stratum+tcp://host:3333 or stratum-local://host:3332"
+                                oninput="toggleSlFields(3)">
                             <input class="input-item input-worker" name="worker3" type="text" placeholder="worker">
                             <input class="input-item input-password" name="passwd3" type="password"
                                 autocomplete="new-password" placeholder="password">
+                            <input class="input-item input-payout hidden" type="text"
+                                placeholder="payout address (optional, for open-mode Stratum Local)">
+                            <input class="input-item input-graffiti hidden" type="text"
+                                placeholder="coinbase graffiti (optional, Stratum Local)">
                         </div>
                     </div>
                 </form>
@@ -466,6 +481,34 @@
         document.cookie = name + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
     }
 
+    function isStratumLocal(url) {
+        return !!url && (url.startsWith("stratum-local://") || url.startsWith("stratum-local+tls://"));
+    }
+    function splitSlUrl(url) {
+        if (!isStratumLocal(url)) return { base: url || "", payout: "", graffiti: "" };
+        const q = url.indexOf("?");
+        if (q < 0) return { base: url, payout: "", graffiti: "" };
+        const qs = new URLSearchParams(url.slice(q + 1));
+        return { base: url.slice(0, q), payout: qs.get("payout") || "", graffiti: qs.get("graffiti") || "" };
+    }
+    function joinSlUrl(url, payout, graffiti) {
+        if (!isStratumLocal(url)) return url;
+        const p = (payout || "").trim();
+        const g = (graffiti || "").trim();
+        if (!p && !g) return url;
+        const base = url.indexOf("?") >= 0 ? url.slice(0, url.indexOf("?")) : url;
+        const parts = [];
+        if (p) parts.push("payout=" + p);
+        if (g) parts.push("graffiti=" + g);
+        return base + "?" + parts.join("&");
+    }
+    function toggleSlFields(i) {
+        const url = $(".pool-panel" + i + " .input-url").value;
+        const on = isStratumLocal(url);
+        $(".pool-panel" + i + " .input-payout").classList.toggle("hidden", !on);
+        $(".pool-panel" + i + " .input-graffiti").classList.toggle("hidden", !on);
+    }
+
     let getDashboardTimer = null;
     const savedPools = [false, false, false];
     function dashboardCallback(req) {
@@ -495,13 +538,13 @@
                 $(".header-status-text").innerHTML = "Idle";
             }
 
-            $(".pool-panel1 .input-url").value = req.pool1;
-            $(".pool-panel1 .input-worker").value = req.worker1;
-            $(".pool-panel2 .input-url").value = req.pool2;
-            $(".pool-panel2 .input-worker").value = req.worker2;
-            $(".pool-panel3 .input-url").value = req.pool3;
-            $(".pool-panel3 .input-worker").value = req.worker3;
             for (let i = 1; i <= 3; i++) {
+                const parts = splitSlUrl(req["pool" + i]);
+                $(".pool-panel" + i + " .input-url").value = parts.base;
+                $(".pool-panel" + i + " .input-worker").value = req["worker" + i];
+                $(".pool-panel" + i + " .input-payout").value = parts.payout;
+                $(".pool-panel" + i + " .input-graffiti").value = parts.graffiti;
+                toggleSlFields(i);
                 const passwd = req["passwd" + i];
                 $(".pool-panel" + i + " .input-password").value = passwd === "*" ? "" : passwd;
                 savedPools[i - 1] = !!req["pool" + i];
@@ -557,14 +600,20 @@
     }
     function submit() {
 
-        let pools = [
-            { pool: cgpoolform.pool1.value, worker: cgpoolform.worker1.value, passwd: cgpoolform.passwd1.value },
-            { pool: cgpoolform.pool2.value, worker: cgpoolform.worker2.value, passwd: cgpoolform.passwd2.value },
-            { pool: cgpoolform.pool3.value, worker: cgpoolform.worker3.value, passwd: cgpoolform.passwd3.value }
-        ];
+        let rawPools = [1, 2, 3].map(i => {
+            const url = joinSlUrl(
+                cgpoolform["pool" + i].value,
+                $(".pool-panel" + i + " .input-payout").value,
+                $(".pool-panel" + i + " .input-graffiti").value
+            );
+            let passwd = cgpoolform["passwd" + i].value;
+            if (isStratumLocal(url) && !passwd && !savedPools[i - 1])
+                passwd = "x";
+            return { idx: i, pool: url, worker: cgpoolform["worker" + i].value, passwd };
+        });
 
         let isCompletePool = true;
-        const updatedPools = pools.filter((pool, index) => {
+        let pools = rawPools.filter((pool, index) => {
             const hasSomeData = pool.pool || pool.worker || pool.passwd;
             const isComplete = pool.pool && pool.worker && (pool.passwd || savedPools[index]);
             const isEmpty = !pool.pool && !pool.worker && !pool.passwd;
@@ -576,8 +625,6 @@
 
             return !isEmpty;
         });
-
-        pools = updatedPools;
 
         if (pools.length == 0) {
             alert("Pool configuration options cannot be empty");
@@ -594,11 +641,11 @@
             return;
         }
         if (pools.some(({ pool }) => pool.startsWith("stratum+tls://") || pool.startsWith("stratum+ssl://"))) {
-            alert("stratum+tls:// and stratum+ssl:// are not supported; use stratum+tcp://");
+            alert("stratum+tls:// and stratum+ssl:// are not supported; use stratum+tcp://, stratum-local://, or stratum-local+tls://");
             return;
         }
-        if (!pools.every(({ pool }) => pool.startsWith("stratum+tcp://"))) {
-            alert("Pool address must start with stratum+tcp://");
+        if (!pools.every(({ pool }) => pool.startsWith("stratum+tcp://") || isStratumLocal(pool))) {
+            alert("Pool address must start with stratum+tcp://, stratum-local://, or stratum-local+tls://");
             return;
         }
 
@@ -639,11 +686,11 @@
 
         cgpoolform.action = '/api/v1/pools';
 
-        const formData = new FormData(cgpoolform);
         const params = new URLSearchParams();
-
-        for (const [key, value] of formData.entries()) {
-            params.append(key, value);
+        for (const p of rawPools) {
+            params.append("pool" + p.idx, p.pool);
+            params.append("worker" + p.idx, p.worker);
+            params.append("passwd" + p.idx, p.passwd);
         }
 
         const urlEncodedData = params.toString();

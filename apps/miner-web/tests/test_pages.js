@@ -181,8 +181,29 @@ const flush = async () => {
         p.ctx.submit();
         await flush();
         assert.equal(p.calls.length, 0);
-        assert.equal(p.alerts.at(-1), 'Pool address must start with stratum+tcp://');
+        assert.equal(p.alerts.at(-1),
+            'Pool address must start with stratum+tcp://, stratum-local://, or stratum-local+tls://');
     }
+    for (const okUrl of ['stratum-local://pi-bitcoin:3332', 'stratum-local+tls://node.example:4332']) {
+        p.calls.length = 0;
+        p.form.pool1.value = okUrl;
+        p.form.worker1.value = 'avalon01';
+        p.form.passwd1.value = '';
+        p.ctx.document.querySelector('.pool-panel1 .input-payout').value =
+            'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+        p.ctx.document.querySelector('.pool-panel1 .input-graffiti').value = '/Avalon/';
+        p.ctx.submit();
+        await flush();
+        assert.equal(p.calls.length, 1);
+        const body = new URLSearchParams(p.calls[0].options.body);
+        assert.equal(body.get('pool1'),
+            okUrl + '?payout=bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4&graffiti=/Avalon/');
+        assert.equal(body.get('worker1'), 'avalon01');
+        assert.equal(body.get('passwd1'), 'x');
+    }
+    p.ctx.document.querySelector('.pool-panel1 .input-payout').value = '';
+    p.ctx.document.querySelector('.pool-panel1 .input-graffiti').value = '';
+    p.form.passwd1.value = 'x';
     p.calls.length = 0;
     p.form.pool1.value = 'stratum+tcp://pool:3333';
     p.calls.length = 0;

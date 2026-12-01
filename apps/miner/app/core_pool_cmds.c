@@ -144,13 +144,16 @@ int pool_outranked(int idx)
 static void pool_kick_if_outranked(void)
 {
     pthread_mutex_lock(&g_stratum.lock);
-    if (g_stratum.t) {
+    if (g_stratum.t || g_stratum.sl_t) {
         pthread_mutex_lock(&g_pools_lock);
         int active = g_pool_active;
         pthread_mutex_unlock(&g_pools_lock);
         if (pool_outranked(active)) {
             g_stratum.user_drop = 1;
-            stratum_tcp_shutdown(g_stratum.t);
+            if (g_stratum.t)
+                stratum_tcp_shutdown(g_stratum.t);
+            if (g_stratum.sl_t)
+                sl_tcp_shutdown(g_stratum.sl_t);
         }
     }
     pthread_mutex_unlock(&g_stratum.lock);
@@ -165,15 +168,41 @@ static int probe_event(void *ctx, sv1_client *c, const sv1_event *ev)
     return 1;
 }
 
+static int sl_probe_event(void *ctx, sl_client *c, const sl_event *ev)
+{
+    (void)c;
+    if (ev->type != SL_EV_MINING_JOB)
+        return 0;
+    *(int *)ctx = 1;
+    return 1;
+}
+
 static int pool_probe(const struct core_pool_pub *p)
 {
     char              url[POOL_URL_MAX], host[POOL_URL_MAX];
     int               port, up = 0;
-    stratum_transport t;
-    sv1_client        sv1;
 
     snprintf(url, sizeof url, "%s", p->url);
     url[strcspn(url, "#")] = '\0';
+
+    if (sl_is_url(url)) {
+        sl_transport sl_t;
+        sl_client    sl;
+        int          is_tls = sl_is_tls_url(url);
+        if (sl_parse_url(url, host, sizeof host, &port) != 0 ||
+                (is_tls ? sl_tls_connect(&sl_t, host, port, NULL) :
+                          sl_tcp_connect(&sl_t, host, port)) != STRATUM_CONNECT_OK)
+            return 0;
+        sl_client_init(&sl);
+        g_trace_quiet = 1;
+        sl_session_run(&sl, &sl_t, p->user, POOL_USER_AGENT, 0u, sl_probe_event, &up);
+        g_trace_quiet = 0;
+        sl_tcp_close(&sl_t);
+        return up;
+    }
+
+    stratum_transport t;
+    sv1_client        sv1;
     if (stratum_parse_url(url, host, sizeof host, &port) != 0 ||
             stratum_tcp_connect(&t, host, port) != STRATUM_CONNECT_OK)
         return 0;

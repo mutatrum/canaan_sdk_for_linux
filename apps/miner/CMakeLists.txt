@@ -147,11 +147,13 @@ add_library(mc_core STATIC
     miner_core/work.c miner_core/share.c miner_core/pipeline.c
     miner_core/driver_avalon.c miner_core/avalon_gen.c miner_core/nonce_ring.c
     miner_core/stratum/sv1.c
-    miner_core/stratum/stratum_net.c)
+    miner_core/stratum/stratum_net.c
+    miner_core/stratum/sl_proto.c
+    miner_core/stratum/sl_net.c)
 target_include_directories(mc_core PUBLIC
     ${M}/miner_core ${M}/miner_core/stratum ${M}/common/json ${M}/common/sha
     ${M}/common/proto ${M}/hal)
-target_link_libraries(mc_core PUBLIC mc_cfg mc_common mc_hal pthread)
+target_link_libraries(mc_core PUBLIC mc_cfg mc_common mc_hal OpenSSL::SSL OpenSSL::Crypto pthread)
 
 add_library(mc_mgmt STATIC
     miner_mgmt/framework.c miner_mgmt/ctrl/thermal.c

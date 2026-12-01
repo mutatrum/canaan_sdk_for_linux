@@ -27,6 +27,8 @@
 typedef struct {
     mc_pipeline *pipe;
     const char  *user;
+    const char  *payout_address;
+    const char  *graffiti;
     uint64_t     start_ms; /* connect time, ms */
     int          got_job;  /* a job of the session reached the ASICs */
 } core_session_ctx;
@@ -107,6 +109,8 @@ static void session_drop(void)
     pthread_mutex_lock(&g_stratum.lock);
     g_stratum.have_job = 0;
     g_stratum.t        = NULL;
+    g_stratum.sl_t     = NULL;
+    g_stratum.sl_c     = NULL;
     snprintf(g_diff, sizeof g_diff, "1");
     g_dead_seq = g_job_seq;
     pthread_mutex_unlock(&g_stratum.lock);
@@ -350,7 +354,7 @@ static void on_notify(core_session_ctx *ctx, const sv1_client *c, int pa)
     char merkle[MC_MERKLE_HEX_LEN];
     merkle_join(c, merkle, sizeof merkle);
 
-    job_tmpl snap;
+    job_tmpl snap = { 0 };
     pthread_mutex_lock(&g_stratum.lock);
     uint32_t seq = g_job_seq + 1;
     if (seq == 0)
@@ -538,6 +542,424 @@ static int pool_pick(pool_set *ps, const int *prio)
     return best;
 }
 
+static void sl_pool_trace(int tx, size_t wire_bytes)
+{
+    if (g_trace_quiet)
+        return;
+    int pj = core_pool_active();
+    if (pj >= 0 && pj < POOL_VALID_NUM) {
+        pthread_mutex_lock(&g_stats_lock);
+        if (tx) {
+            g_pool_st[pj].txcnt++;
+            g_pool_st[pj].txbytes += (uint32_t)wire_bytes;
+        } else {
+            g_pool_st[pj].rxcnt++;
+            g_pool_st[pj].rxbytes += (uint32_t)wire_bytes;
+        }
+        pthread_mutex_unlock(&g_stats_lock);
+    }
+}
+
+static uint64_t sl_nominal_hashrate_hs(void)
+{
+    pthread_mutex_lock(&g_stats_lock);
+    uint32_t mhs = g_chip.tm.mhs_mm;
+    pthread_mutex_unlock(&g_stats_lock);
+    if (mhs > 0u)
+        return (uint64_t)mhs * 1000000ULL;
+    /* Fallback 1 TH/s hint so server emits an initial SetTarget per BIP Section 2.1. */
+    return 1000000000000ULL;
+}
+
+static void on_sl_set_target(const sl_client *c, int pa)
+{
+    pthread_mutex_lock(&g_stratum.lock);
+    if (c->difficulty > 0.0)
+        snprintf(g_diff, sizeof g_diff, "%.8g", c->difficulty);
+    if (g_stratum.have_job && g_job_seq != 0u) {
+        job_tmpl *slot = &g_ring[g_job_seq % JOB_RING];
+        if (slot->seq == g_job_seq && slot->is_sl) {
+            memcpy(slot->sl_target_be, c->target_be, 32u);
+            snprintf(slot->diff, sizeof slot->diff, "%s", g_diff);
+            send_asic_template(slot);
+        }
+    }
+    pthread_mutex_unlock(&g_stratum.lock);
+
+    pthread_mutex_lock(&g_stats_lock);
+    if (pa >= 0 && pa < POOL_VALID_NUM && c->difficulty > 0.0)
+        g_pool_st[pa].wdiff = c->difficulty;
+    pthread_mutex_unlock(&g_stats_lock);
+
+    osif_log(OSIF_LOG_DBG, "pool %d (stratum-local) target updated (diff %.8g)", pa, c->difficulty);
+}
+
+static void on_sl_mining_job(core_session_ctx *ctx, const sl_client *c, const sl_mining_job *job,
+        int pa)
+{
+    uint8_t  mvouts[SL_MAX_MINER_VOUT];
+    size_t   mvouts_len   = 0;
+    uint16_t mvout_count  = 0;
+    uint8_t  mgraffiti[SL_MAX_MINER_GRAFFITI];
+    size_t   mgraffiti_len = 0;
+
+    if (job->unallocated_sats > 0u) {
+        uint8_t spk[SL_MAX_SCRIPTPUBKEY];
+        size_t  spk_len = 0;
+        if (!ctx->payout_address || !ctx->payout_address[0] ||
+                sl_addr_to_scriptpubkey(ctx->payout_address, spk, &spk_len) != 0) {
+            osif_log(OSIF_LOG_ERR,
+                    "Pool %d (stratum-local) job %u has unallocatedSats=%llu but no valid "
+                    "payout_address is configured; refusing to hash",
+                    pa, job->job_id, (unsigned long long)job->unallocated_sats);
+            return;
+        }
+        mvouts_len = sl_build_txout(mvouts, sizeof mvouts, job->unallocated_sats, spk, spk_len);
+        if (mvouts_len == 0u) {
+            osif_log(OSIF_LOG_ERR,
+                    "Pool %d (stratum-local) job %u failed to build payout TxOut", pa,
+                    job->job_id);
+            return;
+        }
+        mvout_count = 1u;
+    }
+
+    if (ctx->graffiti && ctx->graffiti[0] && job->graffiti_budget > 0u &&
+            job->script_sig_len == 0u) {
+        size_t glen = strlen(ctx->graffiti);
+        if (glen > job->graffiti_budget)
+            glen = job->graffiti_budget;
+        if (glen > sizeof mgraffiti)
+            glen = sizeof mgraffiti;
+        memcpy(mgraffiti, ctx->graffiti, glen);
+        mgraffiti_len = glen;
+    }
+
+    sl_job_meta meta;
+    char        coinb1[MC_COINB_HEX_LEN];
+    char        coinb2[MC_COINB_HEX_LEN];
+    char        merkle[MC_MERKLE_HEX_LEN];
+
+    if (sl_build_job_parts(job, c->session_extranonce, c->session_extranonce_len,
+                mgraffiti_len ? mgraffiti : NULL, mgraffiti_len, mvouts_len ? mvouts : NULL,
+                mvouts_len, mvout_count, 0u, &meta, coinb1, sizeof coinb1, coinb2, sizeof coinb2,
+                merkle, sizeof merkle) != 0) {
+        osif_log(OSIF_LOG_ERR, "Pool %d (stratum-local) job %u rejected by budget/size check", pa,
+                job->job_id);
+        return;
+    }
+
+    size_t n2off   = (strlen(coinb1) + strlen(meta.xnonce1_hex)) / 2u;
+    size_t cb_len  = n2off + (size_t)meta.xnonce2_size + strlen(coinb2) / 2u;
+    size_t cb_tail = cb_len - (n2off - n2off % SHA256_BLOCK_BYTES) + SHA256_BLOCK_BYTES;
+    if (cb_tail > MC_COINBASE_MAX) {
+        osif_log(OSIF_LOG_ERR,
+                "Pool %d (stratum-local) job %u not sent to ASICs: coinbase tail %zu bytes (max %d)",
+                pa, job->job_id, cb_tail, MC_COINBASE_MAX);
+        return;
+    }
+
+    int clean = g_pending_clean || strcmp(meta.prevhash_sv1_hex, g_sess_prevhash) != 0;
+
+    job_tmpl snap;
+    memset(&snap, 0, sizeof snap);
+    pthread_mutex_lock(&g_stratum.lock);
+    uint32_t seq = g_job_seq + 1u;
+    if (seq == 0u)
+        seq++;
+    snprintf(snap.version, sizeof snap.version, "%s", meta.version_hex);
+    snprintf(snap.prevhash, sizeof snap.prevhash, "%s", meta.prevhash_sv1_hex);
+    snprintf(snap.nbits, sizeof snap.nbits, "%s", meta.nbits_hex);
+    snprintf(snap.ntime, sizeof snap.ntime, "%s", meta.ntime_hex);
+    mc_job hj = {
+        .version = snap.version, .prevhash = snap.prevhash, .ntime = snap.ntime, .nbits = snap.nbits
+    };
+    snap.hdr_ok = mc_header_tmpl(&hj, snap.hdr) == 0;
+    if (!snap.hdr_ok) {
+        pthread_mutex_unlock(&g_stratum.lock);
+        osif_log(OSIF_LOG_ERR, "Pool %d (stratum-local) job %u header failed to build", pa,
+                job->job_id);
+        if (clean)
+            g_pending_clean = 1;
+        return;
+    }
+    g_version_mask = meta.version_mask;
+    snprintf(g_user, sizeof g_user, "%s", ctx->user ? ctx->user : "");
+    g_job_seq = seq;
+    if (clean)
+        g_dead_seq = seq - 1u;
+    if (c->difficulty > 0.0)
+        snprintf(g_diff, sizeof g_diff, "%.8g", c->difficulty);
+
+    snap.seq            = seq;
+    snap.pool           = pa;
+    snap.xnonce2_size   = meta.xnonce2_size;
+    snap.is_sl          = 1;
+    snap.sl_job_id      = job->job_id;
+    snap.sl_weight_need = meta.coinbase_weight_need;
+    memcpy(snap.sl_target_be, c->target_be, 32u);
+    snap.sl_xnonce1_len = c->session_extranonce_len;
+    memcpy(snap.sl_xnonce1, c->session_extranonce, c->session_extranonce_len);
+    snap.sl_graffiti_len = (uint8_t)mgraffiti_len;
+    if (mgraffiti_len > 0u)
+        memcpy(snap.sl_graffiti, mgraffiti, mgraffiti_len);
+    snap.sl_vouts_len  = (uint8_t)mvouts_len;
+    snap.sl_vout_count = mvout_count;
+    if (mvouts_len > 0u)
+        memcpy(snap.sl_vouts, mvouts, mvouts_len);
+    snprintf(snap.xnonce1, sizeof snap.xnonce1, "%s", meta.xnonce1_hex);
+    snprintf(snap.job_id, sizeof snap.job_id, "%u", job->job_id);
+    snprintf(snap.diff, sizeof snap.diff, "%s", g_diff);
+    snprintf(snap.mask, sizeof snap.mask, "%s", meta.mask_hex);
+    snprintf(snap.coinb1, sizeof snap.coinb1, "%s", coinb1);
+    snprintf(snap.coinb2, sizeof snap.coinb2, "%s", coinb2);
+    snprintf(snap.merkle, sizeof snap.merkle, "%s", merkle);
+    g_ring[seq % JOB_RING] = snap;
+    g_stratum.have_job     = 1;
+    send_asic_template(&snap);
+    pthread_mutex_unlock(&g_stratum.lock);
+
+    g_pending_clean = 0;
+    snprintf(g_sess_prevhash, sizeof g_sess_prevhash, "%s", meta.prevhash_sv1_hex);
+    atomic_store(&g_job_at_ms, now_ms());
+    session_got_job(ctx, pa);
+
+    if (clean) {
+        pthread_mutex_lock(&g_stats_lock);
+        g_local_work++;
+        pthread_mutex_unlock(&g_stats_lock);
+    }
+
+    char bhash[65];
+    mc_block_hash_hex(snap.prevhash, bhash);
+    double ndiff = mc_net_diff_from_nbits(snap.nbits);
+
+    pthread_mutex_lock(&g_stats_lock);
+    int new_block = strcmp(g_block.hash, bhash) != 0;
+    if (new_block) {
+        snprintf(g_block.hash, sizeof g_block.hash, "%s", bhash);
+        g_block.time = now_mono_s();
+        g_block.net_blocks++;
+    }
+    g_block.net_diff = ndiff;
+    if (pa >= 0 && pa < POOL_VALID_NUM) {
+        g_pool_st[pa].getworks++;
+        g_pool_st[pa].bver   = job->version;
+        g_pool_st[pa].height = job->height;
+        if (job->merkle_path.len / 32u < 2u)
+            g_pool_st[pa].bad++;
+        if (c->difficulty > 0.0)
+            g_pool_st[pa].wdiff = c->difficulty;
+    }
+    pthread_mutex_unlock(&g_stats_lock);
+
+    if (new_block)
+        osif_log(OSIF_LOG_INFO, "pool %d (stratum-local): new block, height %u", pa, job->height);
+}
+
+static void on_sl_share_response(core_session_ctx *ctx, const sl_event *ev, int pa)
+{
+    int accepted = (ev->share_status == SL_SHARE_ACCEPTED);
+    pthread_mutex_lock(&g_stratum.lock);
+    mc_pipeline_on_result(ctx->pipe, accepted);
+    mc_tally tally = ctx->pipe->tally;
+    pthread_mutex_unlock(&g_stratum.lock);
+
+    time_t now = time(NULL);
+    double d   = ev->share_matched && ev->share_diff > 0.0 ? ev->share_diff : atof(g_diff);
+    if (d <= 0.0)
+        d = 1.0;
+
+    pthread_mutex_lock(&g_stats_lock);
+    if (pa >= 0 && pa < POOL_VALID_NUM) {
+        if (accepted) {
+            g_pool_st[pa].acc++;
+            g_pool_st[pa].dacc += d;
+            g_pool_st[pa].lsdiff = d;
+            g_pool_st[pa].ltime  = (uint32_t)now;
+        } else if (ev->share_status == SL_SHARE_STALE) {
+            g_pool_st[pa].stale++;
+            g_pool_st[pa].dstale += d;
+        } else {
+            g_pool_st[pa].rej++;
+            g_pool_st[pa].drej += d;
+        }
+    }
+    uint32_t lag = 0;
+    if (g_ping.inflight && g_ping.sent_ms)
+        lag = ping_sample();
+    if (accepted)
+        g_diff_acc += d;
+    else
+        g_diff_rej += d;
+    pthread_mutex_unlock(&g_stats_lock);
+
+    if (lag > 0u)
+        osif_log(OSIF_LOG_INFO, "pool %d (stratum-local) took %u s to answer a share", pa, lag);
+
+    if (ev->block_found)
+        osif_log(OSIF_LOG_INFO, "BLOCK FOUND on pool %d (stratum-local) job=%u share_id=%u", pa,
+                ev->job_id, ev->share_id);
+    else if (accepted)
+        osif_log(OSIF_LOG_DBG,
+                "Accepted (stratum-local) pool %d job=%u share_id=%u, %u accepted / %u rejected",
+                pa, ev->job_id, ev->share_id, tally.accepted, tally.rejected);
+    else
+        osif_log(OSIF_LOG_WARN,
+                "Rejected (stratum-local) pool %d job=%u share_id=%u status=%u (%s), "
+                "%u accepted / %u rejected",
+                pa, ev->job_id, ev->share_id, ev->share_status,
+                ev->reason[0] ? ev->reason : "no reason given", tally.accepted, tally.rejected);
+}
+
+static int on_sl_event(void *ctx_, sl_client *c, const sl_event *ev)
+{
+    atomic_store(&g_main_beat_ms, now_ms());
+    core_session_ctx *ctx = ctx_;
+    int               pa  = core_pool_active();
+
+    switch (ev->type) {
+    case SL_EV_REGISTERED:
+        osif_log(OSIF_LOG_INFO,
+                "registered with stratum-local pool %d (%s / %s, magic 0x%08x, xnonce %uB)", pa,
+                c->server_identity[0] ? c->server_identity : "unknown",
+                c->server_agent[0] ? c->server_agent : "unknown", c->network_magic,
+                c->session_extranonce_len);
+        break;
+    case SL_EV_REGISTER_REFUSED:
+        osif_log(OSIF_LOG_WARN, "stratum-local pool %d refused registration (status=%u: %s)", pa,
+                ev->reg_status, ev->reason[0] ? ev->reason : "no reason");
+        break;
+    case SL_EV_SET_TARGET:
+        on_sl_set_target(c, pa);
+        break;
+    case SL_EV_MINING_JOB:
+        on_sl_mining_job(ctx, c, ev->job, pa);
+        break;
+    case SL_EV_SHARE_RESPONSE:
+        on_sl_share_response(ctx, ev, pa);
+        break;
+    case SL_EV_ERROR:
+        osif_log(OSIF_LOG_WARN, "stratum-local pool %d sent malformed or invalid message", pa);
+        break;
+    default:
+        break;
+    }
+
+    if (!ctx->got_job && c->state >= SL_REGISTERED &&
+            now_ms() - ctx->start_ms >= STRATUM_RECV_TIMEOUT_S * 1000u) {
+        osif_log(OSIF_LOG_WARN, "pool %d (stratum-local) sent no usable job in %d s", pa,
+                STRATUM_RECV_TIMEOUT_S);
+        return 1;
+    }
+    return 0;
+}
+
+static void pool_session_sl(pool_set *ps, int idx, const pool_t *p, const char *purl,
+        mc_pipeline *pipe)
+{
+    char host[POOL_URL_MAX];
+    char payout[129];
+    char graffiti[SL_MAX_MINER_GRAFFITI + 1];
+    int  port = SL_DEFAULT_PORT;
+    if (sl_parse_url_ex(purl, host, sizeof host, &port, payout, sizeof payout, graffiti,
+                sizeof graffiti) != 0) {
+        osif_log(OSIF_LOG_ERR, "pool %d has an invalid stratum-local URL (%s); skipping it", idx,
+                p->url);
+        pool_note_session_end(ps, idx, 0, 0);
+        return;
+    }
+
+    sl_transport t;
+    int          is_tls = sl_is_tls_url(purl);
+    int          rc = is_tls ? sl_tls_connect(&t, host, port, NULL) : sl_tcp_connect(&t, host, port);
+    if (rc != STRATUM_CONNECT_OK) {
+        /* clang-format off */
+        const char *why = rc == STRATUM_CONNECT_RESOLVE ? "name resolution" :
+                rc == STRATUM_CONNECT_TIMEOUT ? "connect timed out" :
+                strerror(errno);
+        /* clang-format on */
+        osif_log(OSIF_LOG_WARN, "cannot connect to stratum-local pool %d (%s:%d): %s; retrying",
+                idx, host, port, why);
+        pool_note_session_end(ps, idx, 0, 0);
+        return;
+    }
+    osif_log(OSIF_LOG_INFO, "connected to stratum-local pool %d (%s:%d)", idx, host, port);
+    publish_active_pool(idx);
+    sl_set_trace(sl_pool_trace);
+
+    pthread_mutex_lock(&g_stats_lock);
+    if (g_netfail_time[g_netfail_index] != 0) {
+        g_netfail_time[g_netfail_index + 1] = (uint32_t)time(NULL);
+        g_netfail_index                     = (g_netfail_index + 2) % 8;
+    }
+    pthread_mutex_unlock(&g_stats_lock);
+
+    sl_client sl;
+    sl_client_init(&sl);
+
+    pthread_mutex_lock(&g_stratum.lock);
+    g_stratum.sl_t      = &t;
+    g_stratum.sl_c      = &sl;
+    g_stratum.have_job  = 0;
+    g_stratum.user_drop = 0;
+    pthread_mutex_unlock(&g_stratum.lock);
+
+    int              outranked = pool_outranked(idx);
+    core_session_ctx ctx       = {
+        .pipe           = pipe,
+        .user           = p->user,
+        .payout_address = payout,
+        .graffiti       = graffiti,
+        .start_ms       = now_ms(),
+    };
+    int              end       = STRATUM_END_STOPPED;
+    if (!outranked) {
+        end = sl_session_run(&sl, &t, p->user, POOL_USER_AGENT, sl_nominal_hashrate_hs(),
+                on_sl_event, &ctx);
+    } else {
+        pthread_mutex_lock(&g_stratum.lock);
+        g_stratum.user_drop = 1;
+        pthread_mutex_unlock(&g_stratum.lock);
+    }
+
+    int established = sl_session_established(&sl) && ctx.got_job;
+    if (established)
+        pool_backoff_reset(ps);
+    session_drop();
+
+    double   dstale  = 0.0;
+    uint32_t cleared = sl_inflight_clear(&sl, &dstale);
+    pthread_mutex_lock(&g_stratum.lock);
+    int user_drop = g_stratum.user_drop;
+    pthread_mutex_unlock(&g_stratum.lock);
+    if (cleared) {
+        pthread_mutex_lock(&g_stats_lock);
+        if (idx < POOL_VALID_NUM) {
+            g_pool_st[idx].stale += cleared;
+            g_pool_st[idx].dstale += dstale;
+        }
+        pthread_mutex_unlock(&g_stats_lock);
+        osif_log(OSIF_LOG_WARN, "Lost %u shares due to stratum-local disconnect on pool %d",
+                cleared, idx);
+    }
+
+    sl_tcp_close(&t);
+    publish_active_pool(-1);
+
+    pthread_mutex_lock(&g_stats_lock);
+    g_netfail_time[g_netfail_index]     = (uint32_t)time(NULL);
+    g_netfail_time[g_netfail_index + 1] = 0;
+    g_pool_failcnt++;
+    pthread_mutex_unlock(&g_stats_lock);
+
+    osif_log(OSIF_LOG_WARN, "Stratum Local connection to pool %d interrupted: %s; reconnecting",
+            idx, stratum_end_str(end));
+    pool_note_session_end(ps, idx, established, user_drop);
+    if (!user_drop)
+        osif_sleep_ms((uint32_t)pool_backoff_next(ps));
+}
+
 void pool_session_once(pool_set *ps, mc_pipeline *pipe)
 {
     atomic_store(&g_main_beat_ms, now_ms());
@@ -560,6 +982,11 @@ void pool_session_once(pool_set *ps, mc_pipeline *pipe)
     if (h) {
         xnsub = !strcmp(h, "#xnsub");
         *h    = '\0';
+    }
+
+    if (sl_is_url(purl)) {
+        pool_session_sl(ps, idx, p, purl, pipe);
+        return;
     }
 
     char host[POOL_URL_MAX];

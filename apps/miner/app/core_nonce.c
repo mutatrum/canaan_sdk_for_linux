@@ -16,6 +16,7 @@
 #include "avalon_gen.h"
 #include "driver_avalon.h"
 #include "fault_report.h"
+#include "hex.h"
 #include "work.h"
 
 #include <stdio.h>
@@ -35,16 +36,18 @@ typedef struct {
     uint32_t  retired;
     uint32_t  tries; /* share checks made, 2 if a repair was tried */
     double    share_diff;
-    uint32_t  h32;         /* top 32 bits of the share hash */
-    char      submit[512]; /* mining.submit line */
+    uint32_t  h32;           /* top 32 bits of the share hash */
+    char      submit[512];   /* mining.submit line (SV1) */
+    uint8_t   sl_frame[384]; /* SubmitShare frame (Stratum Local) */
+    size_t    sl_frame_len;
+    uint8_t   sl_share_id;
 } nonce_attempt;
 
 static int      g_sub_w; /* next write index into g_sub */
 static uint32_t g_pump_circles;
 
 static mc_share_result try_nonce(const job_tmpl *t, const char *sdiff, uint32_t n2,
-        uint32_t true_nonce, uint32_t true_version, uint8_t ntime_off, char *submit_out, size_t cap,
-        double *out_sdiff, uint32_t *out_h32)
+        uint32_t true_nonce, uint32_t true_version, uint8_t ntime_off, nonce_attempt *a)
 {
     char xn2s[132], nonce_hex[9], ntime_hex[9], vbits_hex[9];
     mc_xnonce2_hex((uint64_t)n2, t->xnonce2_size, xn2s, sizeof xn2s);
@@ -75,22 +78,75 @@ static mc_share_result try_nonce(const job_tmpl *t, const char *sdiff, uint32_t 
             job_mask);
     mc_header_hash(hdr, h_be);
 
-    if (!mc_meets_target_hash(h_be, sdiff)) {
+    int meets = 0;
+    if (t->is_sl) {
+        const uint8_t *tgt_be = (g_stratum.sl_c && g_stratum.sl_c->has_target) ?
+                g_stratum.sl_c->target_be :
+                t->sl_target_be;
+        meets = sl_hash_meets_target_be(h_be, tgt_be);
+    } else {
+        meets = mc_meets_target_hash(h_be, sdiff);
+    }
+
+    if (!meets) {
         if (mc_meets_target_hash(h_be, "1")) {
-            if (out_sdiff)
-                *out_sdiff = mc_share_diff_hash(h_be);
-            if (out_h32)
-                *out_h32 = mc_share_hash_h32(h_be);
+            a->share_diff = mc_share_diff_hash(h_be);
+            a->h32        = mc_share_hash_h32(h_be);
             return MC_SHARE_ABOVE_TARGET;
         }
         return MC_SHARE_BAD;
     }
-    if (out_sdiff)
-        *out_sdiff = mc_share_diff_hash(h_be);
-    if (out_h32)
-        *out_h32 = mc_share_hash_h32(h_be);
+    a->share_diff = mc_share_diff_hash(h_be);
+    a->h32        = mc_share_hash_h32(h_be);
+
+    if (t->is_sl) {
+        if (!g_stratum.sl_c)
+            return MC_SHARE_BAD;
+        if (mc_dedup_check(&g_stratum.pipe->dedup, t->job_id, xn2s, ntime_hex, nonce_hex, vbits)) {
+            g_stratum.pipe->dups++;
+            return MC_SHARE_DUP;
+        }
+        uint8_t xn_buf[SL_MAX_EXTRANONCE];
+        size_t  xn1_len = t->sl_xnonce1_len;
+        int     xn2_len = hex_decode_str(xn_buf + xn1_len, sizeof xn_buf - xn1_len, xn2s);
+        if (xn2_len < 0 || xn1_len + (size_t)xn2_len > SL_MAX_EXTRANONCE)
+            return MC_SHARE_BAD;
+        memcpy(xn_buf, t->sl_xnonce1, xn1_len);
+
+        uint8_t share_id = 0;
+        if (sl_inflight_alloc(g_stratum.sl_c, t->sl_job_id, atof(sdiff), &share_id) != 0)
+            return MC_SHARE_BAD;
+
+        uint32_t        base_ver  = (uint32_t)strtoul(t->version, NULL, 16);
+        uint32_t        full_ver  = (base_ver & ~job_mask) | (true_version & job_mask);
+        sl_submit_share sub       = {
+            .share_id             = share_id,
+            .job_id               = t->sl_job_id,
+            .nonce                = true_nonce,
+            .ntime                = base_ntime + ntime_off,
+            .version              = full_ver,
+            .miner_extranonce     = xn_buf,
+            .miner_extranonce_len = xn1_len + (size_t)xn2_len,
+            .miner_graffiti       = t->sl_graffiti_len ? t->sl_graffiti : NULL,
+            .miner_graffiti_len   = t->sl_graffiti_len,
+            .miner_vout_count     = t->sl_vout_count,
+            .miner_vouts          = t->sl_vouts_len ? t->sl_vouts : NULL,
+            .miner_vouts_len      = t->sl_vouts_len,
+            .coinbase_weight_need = t->sl_weight_need,
+        };
+        int flen = sl_encode_submit_share(a->sl_frame, sizeof a->sl_frame, &sub);
+        if (flen < 0) {
+            sl_inflight_match(g_stratum.sl_c, t->sl_job_id, share_id, NULL);
+            return MC_SHARE_BAD;
+        }
+        a->sl_frame_len = (size_t)flen;
+        a->sl_share_id  = share_id;
+        return MC_SHARE_SUBMIT;
+    }
+
     mc_pipeline_set_job(g_stratum.pipe, t->job_id, g_user);
-    return mc_pipeline_on_nonce(g_stratum.pipe, xn2s, ntime_hex, nonce_hex, vbits, submit_out, cap);
+    return mc_pipeline_on_nonce(g_stratum.pipe, xn2s, ntime_hex, nonce_hex, vbits, a->submit,
+            sizeof a->submit);
 }
 
 static void on_asic_telem(const void *data, int len)
@@ -138,8 +194,7 @@ static mc_share_result nonce_repair_same_job(const avalon_nonce_out *no, const c
 {
     uint32_t cn2 = no->nonce2 - laplen;
     a->tries++;
-    mc_share_result rk = try_nonce(a->t, sdiff, cn2, a->nonce, a->version, no->ntime, a->submit,
-            sizeof a->submit, &a->share_diff, &a->h32);
+    mc_share_result rk = try_nonce(a->t, sdiff, cn2, a->nonce, a->version, no->ntime, a);
     if (rk == MC_SHARE_DUP)
         return MC_SHARE_DUP;
     if (rk != MC_SHARE_SUBMIT && rk != MC_SHARE_ABOVE_TARGET)
@@ -161,8 +216,7 @@ static mc_share_result nonce_repair_prev_job(const avalon_nonce_out *no, uint32_
     }
     uint32_t cn2 = no->last_job_nonce2 + 1u + no->nonce2 - laplen;
     a->tries++;
-    mc_share_result rk = try_nonce(prev, prev->diff, cn2, a->nonce, a->version, no->ntime,
-            a->submit, sizeof a->submit, &a->share_diff, &a->h32);
+    mc_share_result rk = try_nonce(prev, prev->diff, cn2, a->nonce, a->version, no->ntime, a);
     if (rk == MC_SHARE_DUP)
         return MC_SHARE_DUP;
     if (rk != MC_SHARE_SUBMIT && rk != MC_SHARE_ABOVE_TARGET)
@@ -183,8 +237,7 @@ static mc_share_result nonce_resolve(const avalon_nonce_out *no, job_tmpl *t, co
     a->tries          = 1;
     a->share_diff     = 0;
     a->h32            = 0;
-    mc_share_result r = try_nonce(t, sdiff, no->nonce2, a->nonce, a->version, no->ntime, a->submit,
-            sizeof a->submit, &a->share_diff, &a->h32);
+    mc_share_result r = try_nonce(t, sdiff, no->nonce2, a->nonce, a->version, no->ntime, a);
     if (r != MC_SHARE_BAD)
         return r;
     uint32_t laplen = nonce_lap_len(no->miner_id);
@@ -237,13 +290,16 @@ static void submit_rec_add_locked(const avalon_nonce_out *no, const nonce_attemp
 static void nonce_submit(const avalon_nonce_out *no, const nonce_attempt *a, int pj,
         const char *sdiff)
 {
-    stratum_transport *t   = g_stratum.t;
-    uint32_t           seq = a->t->seq;
-    int                id  = g_stratum.pipe->sv1.next_id - 1;
+    int                is_sl = a->t->is_sl;
+    stratum_transport *t     = g_stratum.t;
+    sl_transport      *sl_t  = g_stratum.sl_t;
+    uint32_t           seq   = a->t->seq;
+    int                id    = is_sl ? (int)a->sl_share_id : (g_stratum.pipe->sv1.next_id - 1);
     char               job_id[sizeof a->t->job_id], jdiff[32];
     snprintf(job_id, sizeof job_id, "%s", a->t->job_id);
     snprintf(jdiff, sizeof jdiff, "%s", sdiff);
-    sv1_inflight_set_diff(id, atof(sdiff));
+    if (!is_sl)
+        sv1_inflight_set_diff(id, atof(sdiff));
 
     pthread_mutex_lock(&g_stats_lock);
     submit_rec_add_locked(no, a, sdiff);
@@ -255,8 +311,16 @@ static void nonce_submit(const avalon_nonce_out *no, const nonce_attempt *a, int
 
     pthread_mutex_lock(&g_stratum.send);
     pthread_mutex_unlock(&g_stratum.lock);
-    stratum_trace_line(1, a->submit);
-    int serr = t->send_line(t->io, a->submit);
+    int serr = -1;
+    if (is_sl) {
+        if (sl_t && sl_t->send_frame) {
+            sl_trace_frame(1, a->sl_frame_len);
+            serr = sl_t->send_frame(sl_t->io, a->sl_frame, a->sl_frame_len);
+        }
+    } else if (t && t->send_line) {
+        stratum_trace_line(1, a->submit);
+        serr = t->send_line(t->io, a->submit);
+    }
     pthread_mutex_lock(&g_stats_lock);
     if (serr == 0 && !g_ping.inflight) {
         g_ping.sent_ms  = now_ms();
@@ -354,7 +418,7 @@ static void nonce_aging(void)
 
 static void nonce_miss(const avalon_nonce_out *no, const job_tmpl *t)
 {
-    int nosession  = (g_stratum.t == NULL);
+    int nosession  = (g_stratum.t == NULL && g_stratum.sl_t == NULL);
     int impossible = !nosession && no->job_id > g_job_seq;
     /* clang-format off */
     nonce_charge_hw(no,
@@ -381,7 +445,8 @@ static void on_asic_nonce(const avalon_nonce_out *no)
     pthread_mutex_lock(&g_stratum.lock);
     job_tmpl *t       = &g_ring[no->job_id % JOB_RING];
     int       matched = t->seq != 0 && t->seq == no->job_id;
-    if (g_stratum.pipe && g_stratum.t && matched && no->job_id > g_dead_seq)
+    int       has_io  = (g_stratum.t != NULL || g_stratum.sl_t != NULL);
+    if (g_stratum.pipe && has_io && matched && no->job_id > g_dead_seq)
         nonce_live_job(no, t);
     else if (matched)
         nonce_retired(no);

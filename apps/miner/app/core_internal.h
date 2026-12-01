@@ -20,6 +20,7 @@
 #include "pipeline.h"
 #include "pool.h"
 #include "process_version.h"
+#include "sl_net.h"
 #include "stratum_net.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -50,7 +51,9 @@ typedef struct {
 } submit_rec;
 
 struct core_stratum {
-    stratum_transport *t; /* transport, NULL without a session */
+    stratum_transport *t;    /* SV1 transport, NULL without a session */
+    sl_transport      *sl_t; /* Stratum Local transport, NULL without a session */
+    sl_client         *sl_c; /* Stratum Local client state, NULL for SV1 */
     mc_pipeline       *pipe;
     int                have_job;
     int                user_drop; /* session closed by a pool command */
@@ -95,6 +98,17 @@ typedef struct {
     int      xnonce2_size; /* extranonce2 size, bytes */
     uint8_t  hdr[80];      /* block header template */
     int      hdr_ok;
+    int      is_sl; /* 1 for Stratum Local job, 0 for SV1 */
+    uint32_t sl_job_id;
+    uint32_t sl_weight_need;
+    uint8_t  sl_target_be[32]; /* exact 256-bit target in BE order */
+    uint8_t  sl_xnonce1[SL_MAX_SESSION_EXTRANONCE];
+    uint8_t  sl_xnonce1_len;
+    uint8_t  sl_graffiti[SL_MAX_MINER_GRAFFITI];
+    uint8_t  sl_graffiti_len;
+    uint8_t  sl_vouts[SL_MAX_MINER_VOUT];
+    uint8_t  sl_vouts_len;
+    uint16_t sl_vout_count;
     char     version[16], prevhash[72], nbits[16], ntime[16]; /* notify fields, hex */
     /* extranonce1 and version mask hex, job id, difficulty */
     char xnonce1[68], mask[16], job_id[72], diff[32];
