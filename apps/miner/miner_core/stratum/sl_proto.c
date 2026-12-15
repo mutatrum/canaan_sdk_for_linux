@@ -40,14 +40,6 @@ static inline uint64_t rd_le64(const uint8_t *p)
     return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
 }
 
-static inline void wr_be32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)(v);
-}
-
 static inline void wr_le16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v);
@@ -293,15 +285,13 @@ int sl_encode_register_req(uint8_t *out, size_t cap, const char *user_identity,
     size_t ua_w    = words_for_bytes(ua_wire);
 
     /* Words: 0=hdr, 1=rootPtr, 2=envData, 3=envPtr, 4=hashrate, 5=idPtr, 6=uaPtr, 7+=blobs */
-    size_t seg0_words    = 6u + id_w + ua_w;
-    size_t payload_bytes = (1u + seg0_words) * 8u;
-    size_t total_bytes   = 4u + payload_bytes;
-    if (payload_bytes > SL_MAX_FRAME_SIZE || total_bytes > cap)
+    size_t seg0_words  = 6u + id_w + ua_w;
+    size_t total_bytes = (1u + seg0_words) * 8u;
+    if (total_bytes > SL_MAX_FRAME_SIZE || total_bytes > cap)
         return -1;
 
     memset(out, 0, total_bytes);
-    wr_be32(out, (uint32_t)payload_bytes);
-    uint8_t *p = out + 4;
+    uint8_t *p = out;
 
     wr_le32(p + 0, 0u);
     wr_le32(p + 4, (uint32_t)seg0_words);
@@ -345,15 +335,13 @@ int sl_encode_submit_share(uint8_t *out, size_t cap, const sl_submit_share *s)
     size_t vo_w = words_for_bytes(s->miner_vouts_len);
 
     /* Words: 0=hdr, 1=rootPtr, 2=envData, 3=envPtr, 4..6=data(3), 7..9=ptrs(3), 10+=blobs */
-    size_t seg0_words    = 9u + xn_w + gr_w + vo_w;
-    size_t payload_bytes = (1u + seg0_words) * 8u;
-    size_t total_bytes   = 4u + payload_bytes;
-    if (payload_bytes > SL_MAX_FRAME_SIZE || total_bytes > cap)
+    size_t seg0_words  = 9u + xn_w + gr_w + vo_w;
+    size_t total_bytes = (1u + seg0_words) * 8u;
+    if (total_bytes > SL_MAX_FRAME_SIZE || total_bytes > cap)
         return -1;
 
     memset(out, 0, total_bytes);
-    wr_be32(out, (uint32_t)payload_bytes);
-    uint8_t *p = out + 4;
+    uint8_t *p = out;
 
     wr_le32(p + 0, 0u);
     wr_le32(p + 4, (uint32_t)seg0_words);
@@ -361,8 +349,9 @@ int sl_encode_submit_share(uint8_t *out, size_t cap, const sl_submit_share *s)
     wr_le16(p + 16, (uint16_t)SL_TAG_SUBMIT_SHARE);
     wr_le64(p + 24, make_struct_ptr(0, 3, 3));
 
-    /* Data Word 0 (Word 4): shareId@0, pad@1, minerVoutCount@2..3, jobId@4..7 */
+    /* Data Word 0 (Word 4): shareId@0, targetId@1, minerVoutCount@2..3, jobId@4..7 */
     p[32] = s->share_id;
+    p[33] = s->target_id;
     wr_le16(p + 34, s->miner_vout_count);
     wr_le32(p + 36, s->job_id);
     /* Data Word 1 (Word 5): nonce@0..3, ntime@4..7 */
@@ -575,6 +564,7 @@ int sl_decode_frame(const uint8_t *payload, size_t payload_len, sl_msg *out)
         sl_slice tgt;
         if (read_byte_list(seg0, seg0_words, pbase, pw, 0, 0, &tgt) != 0 || tgt.len != 32u)
             return SL_DECODE_ERR;
+        out->u.set_target.target_id = data_u8(d, dbytes, 0);
         memcpy(out->u.set_target.target_le, tgt.ptr, 32u);
         return SL_DECODE_OK;
     }

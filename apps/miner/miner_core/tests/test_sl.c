@@ -40,20 +40,20 @@ void osif_log(osif_loglvl_t lvl, const char *fmt, ...)
     (void)fmt;
 }
 
-/* Canonical wire test vectors from spec/bip-stratum-local/test-vectors.md */
+/* Canonical wire test vectors from spec/bip-stratum-local/test-vectors.md (v0.3.0 self-framed) */
 static const char TV1_REGISTER_REQ[] =
-        "0000005000000000090000000000000001000100000000000000000000000000"
+        "00000000090000000000000001000100000000000000000000000000"
         "010002000088526a740000000500000032000000050000006a00000061786530"
         "3100000042697461786520556c74726100000000";
 
 static const char TV2_REGISTER_RESP[] =
-        "00000060000000000b0000000000000001000100010000000000000000000000"
+        "000000000b0000000000000001000100010000000000000000000000"
         "0100040000000000f9beb4d90d0000003a0000000d000000320000000d000000"
         "220000000000000000000000706f6f6c30310000726561647900000001020304"
         "00000000";
 
 static const char TV3_MINING_JOB[] =
-        "0000012800000000240000000000000001000100020000000000000000000000"
+        "00000000240000000000000001000100020000000000000000000000"
         "0800060065000000e0ffff1f02000000ffffffff000000000100040000000020"
         "00f15365978a051740d10c00a04f9b1500000000a04f9b1500000000401f0000"
         "20000000150000003a000000000000000000000000000000000000000d000000"
@@ -65,25 +65,25 @@ static const char TV3_MINING_JOB[] =
         "017201000000000000000000";
 
 static const char TV4_SUBMIT_SHARE_SERVER_PAYOUT[] =
-        "00000058000000000a0000000000000001000100030000000000000000000000"
-        "030003005300000065000000785634120af1536500200020e801000009000000"
+        "000000000a0000000000000001000100030000000000000000000000"
+        "030003005301000065000000785634120af1536500200020e801000009000000"
         "42000000000000000000000000000000000000000102030400000201";
 
 static const char TV5_SUBMIT_SHARE_MINER_PAYOUT[] =
-        "0000008800000000100000000000000001000100030000000000000000000000"
-        "030003005400010065000000795634120af15365002000208402000009000000"
+        "00000000100000000000000001000100030000000000000000000000"
+        "030003005401010065000000795634120af15365002000208402000009000000"
         "42000000090000002a0000000900000012010000010203040000020161786530"
         "31000000a04f9b15000000001976a91411111111111111111111111111111111"
         "1111111188ac000000000000";
 
 static const char TV6_SHARE_RESP[] =
-        "0000003000000000050000000000000001000100040000000000000000000000"
+        "00000000050000000000000001000100040000000000000000000000"
         "0100010054000000650000000000000000000000";
 
 static const char TV7_SET_TARGET[] =
-        "0000004800000000080000000000000001000100050000000000000000000000"
-        "0000010001000000020100000000000000000000000000000000000000000000"
-        "000000000000000000000100";
+        "0000000009000000000000000100010005000000000000000000000001000100"
+        "0100000000000000010000000201000000000000000000000000000000000000"
+        "00000000000000000000000000000100";
 
 static void test_url_parsing(void)
 {
@@ -134,7 +134,7 @@ static void test_tv1_register_req(void)
 {
     uint8_t exp[128], got[128];
     int     elen = hex_decode_str(exp, sizeof exp, TV1_REGISTER_REQ);
-    assert(elen == 84);
+    assert(elen == 80);
 
     int glen = sl_encode_register_req(got, sizeof got, "axe01", "Bitaxe Ultra", 500000000000ULL);
     assert(glen == elen);
@@ -145,10 +145,10 @@ static void test_tv2_register_resp(void)
 {
     uint8_t wire[128];
     int     wlen = hex_decode_str(wire, sizeof wire, TV2_REGISTER_RESP);
-    assert(wlen == 100);
+    assert(wlen == 96);
 
     sl_msg msg;
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_OK);
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_OK);
     assert(msg.tag == SL_TAG_REGISTER_RESP);
     assert(msg.u.reg_resp.status == SL_REG_ACCEPTED);
     assert(msg.u.reg_resp.network_magic == SL_MAGIC_MAINNET);
@@ -166,10 +166,10 @@ static void test_tv3_mining_job_and_e2e_derivation(void)
 {
     uint8_t wire[512];
     int     wlen = hex_decode_str(wire, sizeof wire, TV3_MINING_JOB);
-    assert(wlen == 300);
+    assert(wlen == 296);
 
     sl_msg msg;
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_OK);
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_OK);
     assert(msg.tag == SL_TAG_MINING_JOB);
 
     const sl_mining_job *j = &msg.u.job;
@@ -269,9 +269,10 @@ static void test_tv4_tv5_submit_share(void)
 
     /* TV4: Server-managed payouts */
     int elen = hex_decode_str(exp, sizeof exp, TV4_SUBMIT_SHARE_SERVER_PAYOUT);
-    assert(elen == 92);
+    assert(elen == 88);
     sl_submit_share s4 = {
         .share_id             = 83,
+        .target_id            = 1,
         .job_id               = 101,
         .nonce                = 0x12345678u,
         .ntime                = 1700000010u,
@@ -286,13 +287,14 @@ static void test_tv4_tv5_submit_share(void)
 
     /* TV5: Miner-managed payouts */
     elen = hex_decode_str(exp, sizeof exp, TV5_SUBMIT_SHARE_MINER_PAYOUT);
-    assert(elen == 140);
+    assert(elen == 136);
     uint8_t mvout[64];
     int     mvlen = hex_decode_str(mvout, sizeof mvout,
                 "a04f9b15000000001976a914111111111111111111111111111111111111111188ac");
     assert(mvlen == 34);
     sl_submit_share s5 = {
         .share_id             = 84,
+        .target_id            = 1,
         .job_id               = 101,
         .nonce                = 0x12345679u,
         .ntime                = 1700000010u,
@@ -317,8 +319,8 @@ static void test_tv6_tv7_responses(void)
     sl_msg  msg;
 
     int wlen = hex_decode_str(wire, sizeof wire, TV6_SHARE_RESP);
-    assert(wlen == 52);
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_OK);
+    assert(wlen == 48);
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_OK);
     assert(msg.tag == SL_TAG_SHARE_RESP);
     assert(msg.u.share_resp.share_id == 84u);
     assert(msg.u.share_resp.job_id == 101u);
@@ -327,9 +329,10 @@ static void test_tv6_tv7_responses(void)
     assert(msg.u.share_resp.reason.len == 0u);
 
     wlen = hex_decode_str(wire, sizeof wire, TV7_SET_TARGET);
-    assert(wlen == 76);
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_OK);
+    assert(wlen == 80);
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_OK);
     assert(msg.tag == SL_TAG_SET_TARGET);
+    assert(msg.u.set_target.target_id == 1u);
     assert(msg.u.set_target.target_le[30] == 0x01u);
 
     uint8_t tbe[32];
@@ -345,14 +348,14 @@ static void test_negative_and_evolution(void)
 
     /* Unknown union tag (e.g. 99) MUST return SL_DECODE_UNKNOWN_TAG for forward compatibility. */
     int wlen = hex_decode_str(wire, sizeof wire, TV6_SHARE_RESP);
-    assert(wlen == 52);
-    wire[4 + 16] = 99; /* StratumMessage union discriminant */
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_UNKNOWN_TAG);
+    assert(wlen == 48);
+    wire[16] = 99; /* StratumMessage union discriminant */
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_UNKNOWN_TAG);
 
     /* Multi-segment stream header MUST be rejected. */
     wlen = hex_decode_str(wire, sizeof wire, TV6_SHARE_RESP);
-    wire[4 + 0] = 1; /* num_segs - 1 = 1 (2 segments) */
-    assert(sl_decode_frame(wire + 4, (size_t)(wlen - 4), &msg) == SL_DECODE_ERR);
+    wire[0] = 1; /* num_segs - 1 = 1 (2 segments) */
+    assert(sl_decode_frame(wire, (size_t)wlen, &msg) == SL_DECODE_ERR);
 
     /* Inflights: alloc, match, mismatch, clear. */
     sl_client c;
@@ -408,11 +411,12 @@ static void *mock_server_thread(void *arg)
     if (cfd < 0)
         return NULL;
 
-    uint8_t hdr[4], body[512];
-    if (read_all(cfd, hdr, 4) == 0) {
-        uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-        if (len <= sizeof body && read_all(cfd, body, len) == 0) {
+    uint8_t body[512];
+    if (read_all(cfd, body, 8) == 0) {
+        uint32_t seg0_words = (uint32_t)body[4] | ((uint32_t)body[5] << 8) |
+                ((uint32_t)body[6] << 16) | ((uint32_t)body[7] << 24);
+        size_t len = 8u + (size_t)seg0_words * 8u;
+        if (len <= sizeof body && read_all(cfd, body + 8, len - 8u) == 0) {
             /* Expect RegisterRequest (tag 0). */
             if (len >= 24 && body[16] == SL_TAG_REGISTER_REQ)
                 srv->got_reg = 1;
@@ -425,17 +429,18 @@ static void *mock_server_thread(void *arg)
     int     l3 = hex_decode_str(tv3, sizeof tv3, TV3_MINING_JOB);
     int     l6 = hex_decode_str(tv6, sizeof tv6, TV6_SHARE_RESP);
     /* Adjust TV6 shareId to 0 (the first shareId allocated by sl_client). */
-    tv6[4 + 32] = 0;
+    tv6[32] = 0;
 
     write_all(cfd, tv2, (size_t)l2);
     write_all(cfd, tv7, (size_t)l7);
     write_all(cfd, tv3, (size_t)l3);
 
-    if (read_all(cfd, hdr, 4) == 0) {
-        uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-        if (len <= sizeof body && read_all(cfd, body, len) == 0) {
-            if (len >= 24 && body[16] == SL_TAG_SUBMIT_SHARE) {
+    if (read_all(cfd, body, 8) == 0) {
+        uint32_t seg0_words = (uint32_t)body[4] | ((uint32_t)body[5] << 8) |
+                ((uint32_t)body[6] << 16) | ((uint32_t)body[7] << 24);
+        size_t len = 8u + (size_t)seg0_words * 8u;
+        if (len <= sizeof body && read_all(cfd, body + 8, len - 8u) == 0) {
+            if (len >= 40 && body[16] == SL_TAG_SUBMIT_SHARE && body[33] == 1u) {
                 srv->got_submit = 1;
                 write_all(cfd, tv6, (size_t)l6);
             }
@@ -471,6 +476,7 @@ static int loopback_on_event(void *ctx_, sl_client *c, const sl_event *ev)
         uint8_t xn[8] = { 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x02, 0x01 };
         sl_submit_share sub = {
             .share_id             = sid,
+            .target_id            = c->target_id,
             .job_id               = ev->job->job_id,
             .nonce                = 0x12345678u,
             .ntime                = ev->job->ntime,
@@ -625,11 +631,12 @@ static void *mock_tls_server_thread(void *arg)
         return NULL;
     }
 
-    uint8_t hdr[4], body[512];
-    if (ssl_read_all(ssl, hdr, 4) == 0) {
-        uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-        if (len <= sizeof body && ssl_read_all(ssl, body, len) == 0) {
+    uint8_t body[512];
+    if (ssl_read_all(ssl, body, 8) == 0) {
+        uint32_t seg0_words = (uint32_t)body[4] | ((uint32_t)body[5] << 8) |
+                ((uint32_t)body[6] << 16) | ((uint32_t)body[7] << 24);
+        size_t len = 8u + (size_t)seg0_words * 8u;
+        if (len <= sizeof body && ssl_read_all(ssl, body + 8, len - 8u) == 0) {
             if (len >= 24 && body[16] == SL_TAG_REGISTER_REQ)
                 srv->got_reg = 1;
         }
@@ -640,17 +647,18 @@ static void *mock_tls_server_thread(void *arg)
     int     l7 = hex_decode_str(tv7, sizeof tv7, TV7_SET_TARGET);
     int     l3 = hex_decode_str(tv3, sizeof tv3, TV3_MINING_JOB);
     int     l6 = hex_decode_str(tv6, sizeof tv6, TV6_SHARE_RESP);
-    tv6[4 + 32] = 0;
+    tv6[32] = 0;
 
     ssl_write_all(ssl, tv2, (size_t)l2);
     ssl_write_all(ssl, tv7, (size_t)l7);
     ssl_write_all(ssl, tv3, (size_t)l3);
 
-    if (ssl_read_all(ssl, hdr, 4) == 0) {
-        uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-        if (len <= sizeof body && ssl_read_all(ssl, body, len) == 0) {
-            if (len >= 24 && body[16] == SL_TAG_SUBMIT_SHARE) {
+    if (ssl_read_all(ssl, body, 8) == 0) {
+        uint32_t seg0_words = (uint32_t)body[4] | ((uint32_t)body[5] << 8) |
+                ((uint32_t)body[6] << 16) | ((uint32_t)body[7] << 24);
+        size_t len = 8u + (size_t)seg0_words * 8u;
+        if (len <= sizeof body && ssl_read_all(ssl, body + 8, len - 8u) == 0) {
+            if (len >= 40 && body[16] == SL_TAG_SUBMIT_SHARE && body[33] == 1u) {
                 srv->got_submit = 1;
                 ssl_write_all(ssl, tv6, (size_t)l6);
             }

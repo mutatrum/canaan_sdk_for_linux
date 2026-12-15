@@ -101,6 +101,7 @@ typedef struct {
     int      is_sl; /* 1 for Stratum Local job, 0 for SV1 */
     uint32_t sl_job_id;
     uint32_t sl_weight_need;
+    uint8_t  sl_target_id;
     uint8_t  sl_target_be[32]; /* exact 256-bit target in BE order */
     uint8_t  sl_xnonce1[SL_MAX_SESSION_EXTRANONCE];
     uint8_t  sl_xnonce1_len;

@@ -25,8 +25,8 @@
 
 /*
  * Binary framed transport.
- * send_frame writes a complete framed message (4-byte BE prefix + payload) and returns 0 on OK.
- * recv_frame reads the 4-byte BE prefix and exact payload into buf (up to cap); returns:
+ * send_frame writes a complete self-framed Cap'n Proto message and returns 0 on OK.
+ * recv_frame reads the 8-byte Word 0 stream header and Segment 0 into buf (up to cap); returns:
  *   > 0 : payload length written to buf (also stored in *out_len)
  *     0 : clean EOF
  *    -2 : read timeout

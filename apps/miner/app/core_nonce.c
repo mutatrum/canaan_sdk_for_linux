@@ -80,10 +80,7 @@ static mc_share_result try_nonce(const job_tmpl *t, const char *sdiff, uint32_t 
 
     int meets = 0;
     if (t->is_sl) {
-        const uint8_t *tgt_be = (g_stratum.sl_c && g_stratum.sl_c->has_target) ?
-                g_stratum.sl_c->target_be :
-                t->sl_target_be;
-        meets = sl_hash_meets_target_be(h_be, tgt_be);
+        meets = sl_hash_meets_target_be(h_be, t->sl_target_be);
     } else {
         meets = mc_meets_target_hash(h_be, sdiff);
     }
@@ -121,6 +118,7 @@ static mc_share_result try_nonce(const job_tmpl *t, const char *sdiff, uint32_t 
         uint32_t        full_ver  = (base_ver & ~job_mask) | (true_version & job_mask);
         sl_submit_share sub       = {
             .share_id             = share_id,
+            .target_id            = t->sl_target_id,
             .job_id               = t->sl_job_id,
             .nonce                = true_nonce,
             .ntime                = base_ntime + ntime_off,

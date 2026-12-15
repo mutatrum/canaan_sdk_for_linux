@@ -579,6 +579,7 @@ static void on_sl_set_target(const sl_client *c, int pa)
     if (g_stratum.have_job && g_job_seq != 0u) {
         job_tmpl *slot = &g_ring[g_job_seq % JOB_RING];
         if (slot->seq == g_job_seq && slot->is_sl) {
+            slot->sl_target_id = c->target_id;
             memcpy(slot->sl_target_be, c->target_be, 32u);
             snprintf(slot->diff, sizeof slot->diff, "%s", g_diff);
             send_asic_template(slot);
@@ -697,6 +698,7 @@ static void on_sl_mining_job(core_session_ctx *ctx, const sl_client *c, const sl
     snap.is_sl          = 1;
     snap.sl_job_id      = job->job_id;
     snap.sl_weight_need = meta.coinbase_weight_need;
+    snap.sl_target_id   = c->target_id;
     memcpy(snap.sl_target_be, c->target_be, 32u);
     snap.sl_xnonce1_len = c->session_extranonce_len;
     memcpy(snap.sl_xnonce1, c->session_extranonce, c->session_extranonce_len);

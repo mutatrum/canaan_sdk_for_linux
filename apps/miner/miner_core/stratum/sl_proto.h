@@ -38,6 +38,7 @@
 /* Bitcoin P2P network magic values (little-endian UInt32). */
 #define SL_MAGIC_MAINNET  0xD9B4BEF9u
 #define SL_MAGIC_TESTNET4 0x283F161Cu
+#define SL_MAGIC_TESTNET5 0x45564946u /* BIP 95 */
 #define SL_MAGIC_SIGNET   0x40CF030Au
 #define SL_MAGIC_REGTEST  0xDAB5BFFAu
 
@@ -111,6 +112,7 @@ typedef struct {
 
 typedef struct {
     uint8_t        share_id;
+    uint8_t        target_id;
     uint32_t       job_id;
     uint32_t       nonce;
     uint32_t       ntime;
@@ -134,6 +136,7 @@ typedef struct {
 } sl_share_resp;
 
 typedef struct {
+    uint8_t target_id;
     uint8_t target_le[32];
 } sl_set_target;
 
@@ -168,6 +171,7 @@ typedef struct {
     uint8_t          session_extranonce_len;
     char             server_identity[SL_TEXT_MAX];
     char             server_agent[SL_TEXT_MAX];
+    uint8_t          target_id;
     uint8_t          target_le[32];
     uint8_t          target_be[32];
     int              has_target;
@@ -207,12 +211,12 @@ int      sl_inflight_alloc(sl_client *c, uint32_t job_id, double diff, uint8_t *
 int      sl_inflight_match(sl_client *c, uint32_t job_id, uint8_t share_id, double *out_diff);
 uint32_t sl_inflight_clear(sl_client *c, double *out_diff);
 
-/* Wire encoders (write 4-byte BE length prefix + Cap'n Proto payload; return total bytes or -1). */
+/* Wire encoders (write self-framed single-segment Cap'n Proto stream; return total bytes or -1). */
 int sl_encode_register_req(uint8_t *out, size_t cap, const char *user_identity,
         const char *user_agent, uint64_t nominal_hash_rate);
 int sl_encode_submit_share(uint8_t *out, size_t cap, const sl_submit_share *s);
 
-/* Wire decoder (takes payload after 4-byte BE length prefix). */
+/* Wire decoder (takes complete self-framed Cap'n Proto stream starting at Word 0). */
 int sl_decode_frame(const uint8_t *payload, size_t payload_len, sl_msg *out);
 
 /* Validation, coinbase assembly, and target utilities. */

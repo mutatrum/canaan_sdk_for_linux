@@ -110,7 +110,7 @@ int sl_session_run(sl_client *c, sl_transport *t, const char *user_identity,
             rc = (n == -2) ? STRATUM_END_TIMEOUT : STRATUM_END_ERROR;
             break;
         }
-        sl_trace_frame(0, payload_len + 4u);
+        sl_trace_frame(0, payload_len);
 
         sl_msg msg;
         int    dr = sl_decode_frame(rx, payload_len, &msg);
@@ -175,6 +175,7 @@ int sl_session_run(sl_client *c, sl_transport *t, const char *user_identity,
                 rc = STRATUM_END_REFUSED;
                 goto done;
             }
+            c->target_id = msg.u.set_target.target_id;
             memcpy(c->target_le, msg.u.set_target.target_le, 32u);
             sl_target_le_to_be(c->target_le, c->target_be);
             c->has_target = 1;
@@ -330,24 +331,30 @@ static int sl_tcp_recv_frame(void *io_, uint8_t *buf, size_t cap, size_t *out_le
 {
     sl_tcp_io *io       = io_;
     uint64_t   deadline = mono_ms() + STRATUM_RECV_TIMEOUT_S * 1000u;
-    uint8_t    hdr[4];
+    uint8_t    hdr[8];
 
-    int hr = read_exact(io, hdr, 4u, deadline);
+    int hr = read_exact(io, hdr, 8u, deadline);
     if (hr <= 0)
         return hr;
 
-    uint32_t frame_len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-            ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-    /* Fail-closed framing per BIP Section 1.1. */
-    if (frame_len == 0u || frame_len > SL_MAX_FRAME_SIZE || frame_len > cap)
+    uint32_t num_segs_m1 = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) |
+            ((uint32_t)hdr[3] << 24);
+    uint32_t seg0_words = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) |
+            ((uint32_t)hdr[7] << 24);
+    /* Fail-closed self-framing per BIP Section 1.1. */
+    if (num_segs_m1 != 0u || seg0_words == 0u)
+        return -1;
+    uint64_t frame_len = 8u + (uint64_t)seg0_words * 8u;
+    if (frame_len > SL_MAX_FRAME_SIZE || frame_len > cap)
         return -1;
 
-    int pr = read_exact(io, buf, frame_len, deadline);
+    memcpy(buf, hdr, 8u);
+    int pr = read_exact(io, buf + 8u, (size_t)(frame_len - 8u), deadline);
     if (pr <= 0)
         return (pr == 0) ? -1 : pr;
 
     if (out_len)
-        *out_len = frame_len;
+        *out_len = (size_t)frame_len;
     return (int)frame_len;
 }
 

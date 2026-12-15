@@ -105,7 +105,7 @@ void osif_sleep_ms(uint32_t ms)
 #undef main
 
 static const char TV3_MINING_JOB[] =
-        "0000012800000000240000000000000001000100020000000000000000000000"
+        "00000000240000000000000001000100020000000000000000000000"
         "0800060065000000e0ffff1f02000000ffffffff000000000100040000000020"
         "00f15365978a051740d10c00a04f9b1500000000a04f9b1500000000401f0000"
         "20000000150000003a000000000000000000000000000000000000000d000000"
@@ -138,6 +138,7 @@ int main(void)
 
     /* Set an easy target (byte 30 = 0x10 -> diff ~0.00024) so CPU finds a valid nonce fast. */
     memset(sl.target_le, 0, sizeof sl.target_le);
+    sl.target_id     = 1u;
     sl.target_le[30] = 0x10u;
     sl_target_le_to_be(sl.target_le, sl.target_be);
     sl.has_target = 1;
@@ -150,9 +151,9 @@ int main(void)
 
     uint8_t tv3_wire[512];
     int     tv3_len = hex_decode_str(tv3_wire, sizeof tv3_wire, TV3_MINING_JOB);
-    assert(tv3_len == 300);
+    assert(tv3_len == 296);
     sl_msg job_msg;
-    assert(sl_decode_frame(tv3_wire + 4, (size_t)(tv3_len - 4), &job_msg) == SL_DECODE_OK);
+    assert(sl_decode_frame(tv3_wire, (size_t)tv3_len, &job_msg) == SL_DECODE_OK);
     assert(job_msg.tag == SL_TAG_MINING_JOB);
 
     /* 1. Fail-closed guard: unallocatedSats > 0 without payout_address MUST NOT hash. */
@@ -229,17 +230,19 @@ int main(void)
     nonce_cb(MSG_ASIC_NONCE, &no, (int)sizeof no);
 
     assert(g_sent_n == 1);
-    assert(g_sent_lens[0] > 4u);
-    /* Verify SubmitShare frame header, discriminant=3, jobId=101, nonce, version=0x20002000 */
-    const uint8_t *p = g_sent_frames[0] + 4;
+    assert(g_sent_lens[0] >= 80u);
+    /* Verify SubmitShare self-framed header, discriminant=3, targetId=1, jobId=101, nonce, version=0x20002000 */
+    const uint8_t *p = g_sent_frames[0];
     assert(p[16] == SL_TAG_SUBMIT_SHARE);
     uint8_t  sid     = p[32];
+    uint8_t  tid     = p[33];
     uint16_t vout_n  = (uint16_t)(p[34] | (p[35] << 8));
     uint32_t jid     = rd_le32_test(p + 36);
     uint32_t s_nonce = rd_le32_test(p + 40);
     uint32_t s_ntime = rd_le32_test(p + 44);
     uint32_t s_ver   = rd_le32_test(p + 48);
     uint32_t s_wu    = rd_le32_test(p + 52);
+    assert(tid == 1u);
     assert(vout_n == 1u);
     assert(jid == 101u);
     assert(s_nonce == solved_nonce);
@@ -270,13 +273,15 @@ int main(void)
     assert(g_pool_st[0].acc == 1u);
     assert(log_find("BLOCK FOUND") != NULL);
 
-    /* 6. Mid-session SetTarget updates active ring target and re-pushes MSG_ASIC_JOB. */
+    /* 6. Mid-session SetTarget updates active ring target and target_id, and re-pushes MSG_ASIC_JOB. */
+    sl.target_id     = 2u;
     sl.target_le[30] = 0x08u;
     sl_target_le_to_be(sl.target_le, sl.target_be);
     sl.difficulty     = sl_target_to_diff(sl.target_le);
     sl_event tgt_ev   = { .type = SL_EV_SET_TARGET };
     assert(on_sl_event(&ctx, &sl, &tgt_ev) == 0);
     assert(g_tmpl_n == 2);
+    assert(g_ring[1 % JOB_RING].sl_target_id == 2u);
     assert(memcmp(g_ring[1 % JOB_RING].sl_target_be, sl.target_be, 32u) == 0);
 
     /* 7. New prevHash advances g_dead_seq and retires nonces from the superseded job. */
