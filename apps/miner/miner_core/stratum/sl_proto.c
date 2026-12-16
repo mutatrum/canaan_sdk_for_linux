@@ -682,8 +682,7 @@ int sl_validate_job(const sl_mining_job *job)
         if (sum_txouts(job->template_vouts.ptr, job->template_vouts.len, job->template_vout_count,
                     &tv_sum) != 0)
             return -1;
-        if (tv_sum + job->unallocated_sats < tv_sum ||
-                tv_sum + job->unallocated_sats != job->total_sats)
+        if (tv_sum > job->total_sats - job->unallocated_sats)
             return -1;
     }
     return 0;
@@ -705,6 +704,8 @@ int sl_build_job_parts(const sl_mining_job *job, const uint8_t *session_xnonce,
     if (miner_graffiti_len > job->graffiti_budget)
         return -1;
     if (miner_vout_count == 0u && miner_vouts_len > 0u)
+        return -1;
+    if ((uint32_t)miner_vout_count + (uint32_t)job->template_vout_count == 0u)
         return -1;
 
     size_t fixed_ss = job->script_sig_head.len + job->template_graffiti.len + miner_graffiti_len +
